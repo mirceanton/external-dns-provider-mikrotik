@@ -4,7 +4,7 @@
 # =================================================================================================
 go = "1.27.5"
 golangci-lint = "2.16.0"
-"github:goreleaser/goreleaser" = "v2.20.5"
+"github:goreleaser/goreleaser" = "v2.20.6"
 "aqua:kubernetes/kubectl" = "1.33.1"
 
 
