@@ -1,14 +1,14 @@
 [
   {
-    "version": "7.25.2",
+    "version": "7.25.3",
     "channel": "stable",
-    "download_url": "https://download.mikrotik.com/routeros/7.25.2/chr-7.25.2.img.zip",
+    "download_url": "https://download.mikrotik.com/routeros/7.25.3/chr-7.25.3.img.zip",
     "allow_failure": false
   },
   {
-    "version": "7.24.7",
+    "version": "7.24.8",
     "channel": "long-term",
-    "download_url": "https://download.mikrotik.com/routeros/7.24.7/chr-7.24.7.img.zip",
+    "download_url": "https://download.mikrotik.com/routeros/7.24.8/chr-7.24.8.img.zip",
     "allow_failure": false
   }
 ]
