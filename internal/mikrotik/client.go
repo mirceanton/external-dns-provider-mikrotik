@@ -353,6 +353,9 @@ func (c *MikrotikApiClient) doRequest(ctx context.Context, method, path string, 
 	}
 
 	req.SetBasicAuth(c.Username, c.Password)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	resp, err := c.Do(req)
 	if err != nil {

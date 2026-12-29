@@ -53,6 +53,14 @@ extraArgs:
 
 If you set `SERVER_WRITE_TIMEOUT` on the webhook, make sure it is not shorter than that total.
 
+### PTR Records
+
+RouterOS cannot store static `PTR` records. Instead, it automatically answers `PTR` queries based on the static `A`/`AAAA` records.
+
+This means that the `--create-ptr` flag of external-dns has no effect with this provider: `PTR` endpoints are ignored, and reverse DNS works without them.
+
+See mirceanton/external-dns-provider-mikrotik#352
+
 ## ⚙️ Configuration Options
 
 ### MikroTik Connection Configuration

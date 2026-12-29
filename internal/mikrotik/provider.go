@@ -110,6 +110,23 @@ func createPriority(ep *endpoint.Endpoint) int {
 	return 1
 }
 
+// AdjustEndpoints drops the desired endpoints that RouterOS cannot store, before they reach the plan.
+//
+// RouterOS has no static PTR records: it answers PTR queries from the static A/AAAA entries instead.
+// If PTR endpoints (i.e. from --create-ptr) were planned, they would fail every batch they are part of.
+func (p *MikrotikProvider) AdjustEndpoints(endpoints []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
+	adjusted := make([]*endpoint.Endpoint, 0, len(endpoints))
+	for _, ep := range endpoints {
+		if ep.RecordType == endpoint.RecordTypePTR {
+			log.Debugf("Ignoring PTR endpoint %s: RouterOS answers PTR queries from static A/AAAA records", ep.DNSName)
+			continue
+		}
+		adjusted = append(adjusted, ep)
+	}
+
+	return adjusted, nil
+}
+
 // GetDomainFilter returns the domain filter for the provider.
 func (p *MikrotikProvider) GetDomainFilter() endpoint.DomainFilterInterface {
 	return p.domainFilter

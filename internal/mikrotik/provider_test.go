@@ -847,3 +847,54 @@ func TestMikrotikProvider_ApplyChanges_CreatesOwnershipRecordsFirst(t *testing.T
 		t.Errorf("Expected creation order %v, got %v", expected, created)
 	}
 }
+
+func TestMikrotikProvider_AdjustEndpoints(t *testing.T) {
+	a := NewEndpoint("a.example.com", []string{"192.0.2.1"}, "A", 3600, nil)
+	aaaa := NewEndpoint("aaaa.example.com", []string{"2001:db8::1"}, "AAAA", 3600, nil)
+	txt := NewEndpoint("txt.example.com", []string{"some text"}, "TXT", 3600, nil)
+	ptrV4 := NewEndpoint("1.2.0.192.in-addr.arpa", []string{"a.example.com"}, "PTR", 3600, nil)
+	ptrV6 := NewEndpoint("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa", []string{"aaaa.example.com"}, "PTR", 3600, nil)
+
+	tests := []struct {
+		name      string
+		endpoints []*endpoint.Endpoint
+		expected  []*endpoint.Endpoint
+	}{
+		{
+			name:      "No PTR endpoints - everything is kept",
+			endpoints: []*endpoint.Endpoint{a, aaaa, txt},
+			expected:  []*endpoint.Endpoint{a, aaaa, txt},
+		},
+		{
+			name:      "PTR endpoints are dropped, the rest keep their order",
+			endpoints: []*endpoint.Endpoint{ptrV4, a, ptrV6, aaaa, txt},
+			expected:  []*endpoint.Endpoint{a, aaaa, txt},
+		},
+		{
+			name:      "Only PTR endpoints",
+			endpoints: []*endpoint.Endpoint{ptrV4, ptrV6},
+			expected:  []*endpoint.Endpoint{},
+		},
+		{
+			name:      "No endpoints",
+			endpoints: []*endpoint.Endpoint{},
+			expected:  []*endpoint.Endpoint{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adjusted, err := (&MikrotikProvider{}).AdjustEndpoints(tt.endpoints)
+			if err != nil {
+				t.Fatalf("Unexpected error: %v", err)
+			}
+			// A nil slice would be serialized as `null` rather than `[]` by the webhook server.
+			if adjusted == nil {
+				t.Fatal("Expected a non-nil slice")
+			}
+			if !slices.Equal(adjusted, tt.expected) {
+				t.Errorf("Expected %v, got %v", tt.expected, adjusted)
+			}
+		})
+	}
+}

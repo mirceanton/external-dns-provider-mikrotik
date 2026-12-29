@@ -704,6 +704,10 @@ func TestCreateDNSRecords(t *testing.T) {
 
 				// Handle PUT requests to /rest/ip/dns/static
 				if r.Method == http.MethodPut && r.URL.Path == "/rest/ip/dns/static" {
+					if got := r.Header.Get("Content-Type"); got != "application/json" {
+						t.Errorf("Expected Content-Type %q, got %q", "application/json", got)
+					}
+
 					if tc.statusCode == http.StatusInternalServerError {
 						http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 						return
@@ -852,12 +856,13 @@ func TestCreateDNSRecords_AlreadyExists(t *testing.T) {
 
 func TestDoRequest(t *testing.T) {
 	testCases := []struct {
-		name           string
-		method         string
-		path           string
-		body           string
-		expectedStatus int
-		expectError    bool
+		name                string
+		method              string
+		path                string
+		body                string
+		expectedContentType string
+		expectedStatus      int
+		expectError         bool
 	}{
 		{
 			name:           "Successful GET request",
@@ -868,12 +873,13 @@ func TestDoRequest(t *testing.T) {
 			expectError:    false,
 		},
 		{
-			name:           "Successful POST request with body",
-			method:         "POST",
-			path:           "ip/dns/static",
-			body:           `{"name":"test.com","type":"A","address":"1.2.3.4"}`,
-			expectedStatus: http.StatusOK,
-			expectError:    false,
+			name:                "Successful POST request with body",
+			method:              "POST",
+			path:                "ip/dns/static",
+			body:                `{"name":"test.com","type":"A","address":"1.2.3.4"}`,
+			expectedContentType: "application/json",
+			expectedStatus:      http.StatusOK,
+			expectError:         false,
 		},
 		{
 			name:           "404 Not Found",
@@ -904,6 +910,10 @@ func TestDoRequest(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Content-Type"); got != tc.expectedContentType {
+					t.Errorf("Expected Content-Type %q, got %q", tc.expectedContentType, got)
+				}
+
 				// Handle special paths that simulate different status codes
 				if r.URL.Path == "/rest/unauthorized" {
 					http.Error(w, "Unauthorized", http.StatusUnauthorized)
