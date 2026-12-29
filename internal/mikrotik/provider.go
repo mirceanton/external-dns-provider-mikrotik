@@ -87,14 +87,22 @@ func (p *MikrotikProvider) ApplyChanges(ctx context.Context, changes *plan.Chang
 	// external-dns recovers from an ownership record with no matching record, but it never manages
 	// a record that lost its ownership record again. So ownership records are deleted last, and
 	// are kept if deleting the record they belong to failed.
-	records, ownershipRecords := splitOwnershipRecords(slices.Concat(changes.UpdateOld, changes.Delete))
+	records, ownershipRecords := splitOwnershipRecords(changes.Delete)
 	for _, ep := range slices.Concat(records, ownershipRecords) {
 		batch.apply(ctx, actionDelete, ep, p.client.DeleteRecordsFromEndpoint)
 	}
 
-	// For the same reason, ownership records are created first, and records only if that succeeded.
+	// Replacing an ownership record with a delete and a create would leave the record it belongs to
+	// without one in between, so they are updated in place.
+	for i, ep := range changes.UpdateNew {
+		batch.apply(ctx, actionUpdate, ep, func(ctx context.Context, ep *endpoint.Endpoint) error {
+			return p.client.UpdateRecordFromEndpoint(ctx, changes.UpdateOld[i], ep)
+		})
+	}
+
+	// Ownership records are created first, and records only if that succeeded, to never have one without an owner.
 	// Nothing is created for names with a failed delete either, to not mix the old and new state.
-	records, ownershipRecords = splitOwnershipRecords(slices.Concat(changes.Create, changes.UpdateNew))
+	records, ownershipRecords = splitOwnershipRecords(changes.Create)
 	for _, ep := range slices.Concat(ownershipRecords, records) {
 		batch.apply(ctx, actionCreate, ep, func(ctx context.Context, ep *endpoint.Endpoint) error {
 			_, err := p.client.CreateRecordsFromEndpoint(ctx, ep)
@@ -324,10 +332,14 @@ func (p *MikrotikProvider) aggregateRecordsToEndpoints(records []DNSRecord) ([]*
 	return endpoints, nil
 }
 
-// filterChanges processes the given plan.Changes to optimize updates by splitting them into deletes and creates
+// filterChanges processes the given plan.Changes to optimize updates by splitting them into deletes and creates.
+// Only the updates of ownership records are left as such, since those have to be applied in place.
 func (p *MikrotikProvider) filterChanges(changes *plan.Changes) (*plan.Changes, error) {
 	if len(changes.UpdateOld) == 0 || len(changes.UpdateNew) == 0 {
-		return changes, nil
+		return &plan.Changes{
+			Create: slices.Concat(changes.Create, changes.UpdateNew),
+			Delete: slices.Concat(changes.UpdateOld, changes.Delete),
+		}, nil
 	}
 
 	if len(changes.UpdateOld) != len(changes.UpdateNew) {
@@ -350,8 +362,18 @@ func (p *MikrotikProvider) filterChanges(changes *plan.Changes) (*plan.Changes, 
 			return nil, fmt.Errorf("mismatched UpdateOld and UpdateNew endpoints at index %d: %v vs %v", key, oldEndpoint, newEndpoint)
 		}
 
+		sameMetadata := p.compareEndpointsMetadata(oldEndpoint, newEndpoint)
+
+		if isOwnershipRecord(oldEndpoint) && isOwnershipRecord(newEndpoint) {
+			if !sameMetadata || !oldEndpoint.Targets.Same(newEndpoint.Targets) {
+				newChanges.UpdateOld = append(newChanges.UpdateOld, oldEndpoint)
+				newChanges.UpdateNew = append(newChanges.UpdateNew, newEndpoint)
+			}
+			continue
+		}
+
 		// if metadata matches, do partial update
-		if p.compareEndpointsMetadata(oldEndpoint, newEndpoint) {
+		if sameMetadata {
 			deleteEndpoint, createEndpoint := p.diffEndpoints(oldEndpoint, newEndpoint)
 			if deleteEndpoint != nil {
 				newChanges.Delete = append(newChanges.Delete, deleteEndpoint)

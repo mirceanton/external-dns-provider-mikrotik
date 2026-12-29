@@ -241,6 +241,67 @@ func (c *MikrotikApiClient) CreateRecordsFromEndpoint(ctx context.Context, ep *e
 	return createdRecords, nil
 }
 
+// UpdateRecordFromEndpoint turns the DNS record of an endpoint with a single target into that of another one.
+// The record is changed in place, so there is no point in time at which it does not exist.
+//
+// Creating the new record before deleting the old one is not an option: RouterOS allows multiple records
+// with the same name and different targets, but not ones that only differ in settings like the TTL or comment.
+func (c *MikrotikApiClient) UpdateRecordFromEndpoint(ctx context.Context, oldEndpoint, newEndpoint *endpoint.Endpoint) error {
+	log.Infof("updating DNS record from endpoint %+v to %+v", oldEndpoint, newEndpoint)
+
+	desiredRecords, err := NewDNSRecords(newEndpoint)
+	if err != nil {
+		return fmt.Errorf("failed to convert endpoint to DNS records: %w", err)
+	}
+	if len(desiredRecords) != 1 {
+		return fmt.Errorf("expected a single target, got %d", len(desiredRecords))
+	}
+	desired := desiredRecords[0]
+	c.applyDefaults(desired)
+
+	allRecords, err := c.GetDNSRecords(ctx, DNSRecordFilter{Name: oldEndpoint.DNSName, Type: oldEndpoint.RecordType})
+	if err != nil {
+		return fmt.Errorf("failed to get DNS records for %s::%s: %w", oldEndpoint.RecordType, oldEndpoint.DNSName, err)
+	}
+
+	// The record to keep is the one that already is as desired, if any, or else the first old one
+	var oldRecords []DNSRecord
+	var kept *DNSRecord
+	for i := range allRecords {
+		record := &allRecords[i]
+		if record.isEquivalentTo(desired) {
+			kept = record
+		}
+		target, err := record.toExternalDNSTarget()
+		if err != nil {
+			log.Errorf("error converting record to external-dns target: %v", err)
+			continue
+		}
+		if slices.Contains(oldEndpoint.Targets, target) {
+			oldRecords = append(oldRecords, *record)
+		}
+	}
+	if kept == nil {
+		if len(oldRecords) == 0 {
+			log.Warnf("DNS record %s::%s to update not found, creating it", oldEndpoint.RecordType, oldEndpoint.DNSName)
+			_, err := c.ensureDNSRecord(ctx, desired)
+			return err
+		}
+		kept = &oldRecords[0]
+	}
+
+	// Any other old records are redundant, and could conflict with the update
+	for i := range oldRecords {
+		if oldRecords[i].ID != kept.ID {
+			if err := c.deleteDNSRecord(ctx, &oldRecords[i]); err != nil {
+				return err
+			}
+		}
+	}
+
+	return c.updateDNSRecord(ctx, kept, desired)
+}
+
 // ensureDNSRecord creates a single DNS record, unless an identical one is already there.
 // This happens when retrying a batch that was only partially applied.
 // The lookup is only done on conflict, so regular creates still cost a single request.
@@ -315,6 +376,33 @@ func (c *MikrotikApiClient) createDNSRecord(ctx context.Context, record *DNSReco
 	log.Debugf("created record: %+v", createdRecord)
 
 	return &createdRecord, nil
+}
+
+// updateDNSRecord changes the fields of an existing DNS record that differ from the desired ones
+func (c *MikrotikApiClient) updateDNSRecord(ctx context.Context, existing, desired *DNSRecord) error {
+	fields, err := existing.changedFields(desired)
+	if err != nil {
+		return fmt.Errorf("error comparing DNS records: %w", err)
+	}
+	if len(fields) == 0 {
+		log.Infof("DNS record %s is already up to date", existing.ID)
+		return nil
+	}
+	log.Infof("updating DNS record (ID: %s): %v", existing.ID, fields)
+
+	jsonBody, err := json.Marshal(fields)
+	if err != nil {
+		return fmt.Errorf("error marshalling DNS record fields: %w", err)
+	}
+
+	resp, err := c.doRequest(ctx, http.MethodPatch, fmt.Sprintf("ip/dns/static/%s", existing.ID), "", bytes.NewReader(jsonBody))
+	if err != nil {
+		return fmt.Errorf("error updating DNS record: %w", err)
+	}
+	defer resp.Body.Close()
+	log.Debugf("record updated successfully: %s", existing.ID)
+
+	return nil
 }
 
 // deleteDNSRecord deletes a single DNS record

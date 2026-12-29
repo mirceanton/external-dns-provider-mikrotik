@@ -233,3 +233,53 @@ func TestIntegration_Update_MultipleTargets(t *testing.T) {
 	integrationAssertRecordExists(t, p, "multi.integration.test", "A", "4.4.4.4")
 	integrationAssertTargetAbsent(t, p, "multi.integration.test", "A", "1.1.1.1")
 }
+
+func TestIntegration_Update_OwnershipRecordInPlace(t *testing.T) {
+	p := newIntegrationProvider(t)
+	ownership := func(text string, ttl int64, props map[string]string) *endpoint.Endpoint {
+		return NewEndpoint("a-owned.integration.test", []string{text}, "TXT", ttl, []map[string]string{props}).
+			WithLabel(endpoint.OwnedRecordLabelKey, "owned.integration.test")
+	}
+	getRecord := func() DNSRecord {
+		t.Helper()
+		records, err := p.client.GetDNSRecords(t.Context(), DNSRecordFilter{Name: "a-owned.integration.test", Type: "TXT"})
+		if err != nil {
+			t.Fatalf("GetDNSRecords() failed: %v", err)
+		}
+		if len(records) != 1 {
+			t.Fatalf("expected a single ownership record, got %+v", records)
+		}
+		return records[0]
+	}
+
+	current := ownership("one", 3600, map[string]string{"comment": "c"})
+	t.Cleanup(func() {
+		integrationApplyChanges(t, p, &plan.Changes{Delete: []*endpoint.Endpoint{current}})
+	})
+	integrationApplyChanges(t, p, &plan.Changes{Create: []*endpoint.Endpoint{current}})
+	id := getRecord().ID
+
+	for _, updated := range []*endpoint.Endpoint{
+		ownership("two", 3600, map[string]string{"comment": "c"}),                                                 // only the text
+		ownership("two", 7200, map[string]string{"comment": "d", "match-subdomain": "true", "address-list": "l"}), // only settings
+		ownership("three", 3600, nil), // clear all settings
+	} {
+		integrationApplyChanges(t, p, &plan.Changes{
+			UpdateOld: []*endpoint.Endpoint{current},
+			UpdateNew: []*endpoint.Endpoint{updated},
+		})
+		current = updated
+
+		record := getRecord()
+		if record.ID != id {
+			t.Errorf("expected record %s to be updated in place, got %s", id, record.ID)
+		}
+		expected, err := NewDNSRecords(updated)
+		if err != nil {
+			t.Fatalf("NewDNSRecords() failed: %v", err)
+		}
+		if !record.isEquivalentTo(expected[0]) {
+			t.Errorf("expected record %+v, got %+v", expected[0], record)
+		}
+	}
+}
