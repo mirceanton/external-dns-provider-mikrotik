@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"sigs.k8s.io/external-dns/endpoint"
@@ -760,6 +761,90 @@ func TestCreateDNSRecords(t *testing.T) {
 				if len(records) != tc.expectedRecords {
 					t.Errorf("Expected %d records created, got %d", tc.expectedRecords, len(records))
 				}
+			}
+		})
+	}
+}
+
+func TestCreateDNSRecords_AlreadyExists(t *testing.T) {
+	existing := func(mutate func(r *DNSRecord)) []DNSRecord {
+		// Another target for the same name, which must always be left alone
+		other := DNSRecord{ID: "*1", Name: "a.example.com", Type: "A", Address: "9.9.9.9", TTL: "1h", Disabled: "false"}
+		match := DNSRecord{ID: "*2", Name: "a.example.com", Type: "A", Address: "1.1.1.1", TTL: "1h", Comment: "external-dns", Disabled: "false"}
+		if mutate != nil {
+			mutate(&match)
+		}
+		return []DNSRecord{other, match}
+	}
+
+	testCases := []struct {
+		name             string
+		existing         []DNSRecord
+		errorDetail      string
+		expectError      bool
+		expectedRequests []string
+	}{
+		{
+			name:             "identical record is kept",
+			existing:         existing(nil),
+			errorDetail:      "failure: entry already exists",
+			expectedRequests: []string{"PUT", "GET"},
+		},
+		{
+			name:             "record with different metadata is an error and left untouched",
+			existing:         existing(func(r *DNSRecord) { r.Comment = "manual" }),
+			errorDetail:      "failure: entry already exists",
+			expectError:      true,
+			expectedRequests: []string{"PUT", "GET"},
+		},
+		{
+			name:             "conflict without a matching record is an error",
+			existing:         existing(func(r *DNSRecord) { r.Address = "8.8.8.8" }),
+			errorDetail:      "failure: entry already exists",
+			expectError:      true,
+			expectedRequests: []string{"PUT", "GET"},
+		},
+		{
+			name:             "other bad requests are not treated as conflicts",
+			existing:         existing(nil),
+			errorDetail:      "invalid value for argument address",
+			expectError:      true,
+			expectedRequests: []string{"PUT"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests = append(requests, r.Method)
+				if r.Method == http.MethodGet {
+					_ = json.NewEncoder(w).Encode(tc.existing)
+					return
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": 400, "message": "Bad Request", "detail": tc.errorDetail})
+			}))
+			defer server.Close()
+
+			client, err := NewMikrotikClient(
+				&MikrotikConnectionConfig{BaseUrl: server.URL},
+				&MikrotikDefaults{DefaultTTL: 3600, DefaultComment: "external-dns"},
+			)
+			if err != nil {
+				t.Fatalf("Failed to create client: %v", err)
+			}
+
+			// No TTL or comment, to check that the defaults are part of the comparison
+			records, err := client.CreateRecordsFromEndpoint(t.Context(), NewEndpoint("a.example.com", []string{"1.1.1.1"}, "A", 0, nil))
+			if (err != nil) != tc.expectError {
+				t.Fatalf("Expected error: %v, got %v", tc.expectError, err)
+			}
+			if !tc.expectError && (len(records) != 1 || records[0].Address != "1.1.1.1") {
+				t.Errorf("Expected the 1.1.1.1 record to be returned, got %+v", records)
+			}
+			if !slices.Equal(requests, tc.expectedRequests) {
+				t.Errorf("Expected requests %v, got %v", tc.expectedRequests, requests)
 			}
 		})
 	}

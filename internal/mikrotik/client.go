@@ -8,12 +8,14 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"os"
 	"slices"
+	"strings"
 
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/publicsuffix"
@@ -62,6 +64,24 @@ type MikrotikSystemInfo struct {
 	Version              string `json:"version"`
 	WriteSectSinceReboot string `json:"write-sect-since-reboot"`
 	WriteSectTotal       string `json:"write-sect-total"`
+}
+
+// apiError is returned when the RouterOS API answers with a non-2xx status
+type apiError struct {
+	Status string
+	Body   string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("request failed: %s", e.Status)
+}
+
+// isAlreadyExistsError tells whether RouterOS rejected a create because of a duplicate entry.
+// There is no dedicated status code for it, only a generic 400 with this detail:
+// {"detail":"failure: entry already exists","error":400,"message":"Bad Request"}
+func isAlreadyExistsError(err error) bool {
+	var apiErr *apiError
+	return errors.As(err, &apiErr) && strings.Contains(apiErr.Body, "already exists")
 }
 
 // NewMikrotikClient creates a new instance of MikrotikApiClient
@@ -210,7 +230,7 @@ func (c *MikrotikApiClient) CreateRecordsFromEndpoint(ctx context.Context, ep *e
 
 	createdRecords := []*DNSRecord{}
 	for _, record := range records {
-		created, err := c.createDNSRecord(ctx, record)
+		created, err := c.ensureDNSRecord(ctx, record)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create DNS record: %w", err)
 		}
@@ -221,10 +241,38 @@ func (c *MikrotikApiClient) CreateRecordsFromEndpoint(ctx context.Context, ep *e
 	return createdRecords, nil
 }
 
-// createDNSRecord creates a single DNS record
-func (c *MikrotikApiClient) createDNSRecord(ctx context.Context, record *DNSRecord) (*DNSRecord, error) {
-	log.Infof("creating DNS record: %+v", record)
+// ensureDNSRecord creates a single DNS record, unless an identical one is already there.
+// This happens when retrying a batch that was only partially applied.
+// The lookup is only done on conflict, so regular creates still cost a single request.
+//
+// An existing record that differs from the desired one is reported and left untouched, since
+// it may have been created by someone else: not all external-dns registries can tell us that.
+func (c *MikrotikApiClient) ensureDNSRecord(ctx context.Context, record *DNSRecord) (*DNSRecord, error) {
+	// The defaults have to be part of the comparison below
+	c.applyDefaults(record)
 
+	created, createErr := c.createDNSRecord(ctx, record)
+	if createErr == nil || !isAlreadyExistsError(createErr) {
+		return created, createErr
+	}
+	log.Infof("DNS record %s::%s already exists, comparing it to the desired state", record.Type, record.Name)
+
+	existingRecords, err := c.GetDNSRecords(ctx, DNSRecordFilter{Name: record.Name, Type: record.Type})
+	if err != nil {
+		return nil, fmt.Errorf("failed to look up existing DNS record: %w", err)
+	}
+	for i := range existingRecords {
+		if existingRecords[i].isEquivalentTo(record) {
+			log.Infof("DNS record %s is already up to date", existingRecords[i].ID)
+			return &existingRecords[i], nil
+		}
+	}
+
+	return nil, fmt.Errorf("a conflicting %s record for %s exists with different settings: %w", record.Type, record.Name, createErr)
+}
+
+// applyDefaults fills in the default TTL and comment on records that don't specify them
+func (c *MikrotikApiClient) applyDefaults(record *DNSRecord) {
 	// Enforce Default TTL
 	if record.TTL == "0s" && c.DefaultTTL > 0 {
 		log.Debugf("Setting default TTL for created record: %+v", record)
@@ -240,6 +288,11 @@ func (c *MikrotikApiClient) createDNSRecord(ctx context.Context, record *DNSReco
 			record.Comment = c.DefaultComment
 		}
 	}
+}
+
+// createDNSRecord creates a single DNS record
+func (c *MikrotikApiClient) createDNSRecord(ctx context.Context, record *DNSRecord) (*DNSRecord, error) {
+	log.Infof("creating DNS record: %+v", record)
 
 	// Serialize the data to JSON to be sent to the API
 	jsonBody, err := json.Marshal(record)
@@ -311,7 +364,7 @@ func (c *MikrotikApiClient) doRequest(ctx context.Context, method, path string, 
 		respBody, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		log.Errorf("request failed with status %s, response: %s", resp.Status, string(respBody))
-		return nil, fmt.Errorf("request failed: %s", resp.Status)
+		return nil, &apiError{Status: resp.Status, Body: string(respBody)}
 	}
 	log.Debugf("request succeeded with status %s", resp.Status)
 

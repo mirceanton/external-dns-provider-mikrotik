@@ -171,6 +171,17 @@ func TestIntegration_Create_NS(t *testing.T) {
 	integrationAssertRecordExists(t, p, "ns.integration.test", "NS", "ns1.example.com")
 }
 
+func TestIntegration_Create_IsIdempotent(t *testing.T) {
+	p := newIntegrationProvider(t)
+	ep := NewEndpoint("retry.integration.test", []string{"1.1.1.1"}, "A", 3600, nil)
+	t.Cleanup(func() {
+		integrationApplyChanges(t, p, &plan.Changes{Delete: []*endpoint.Endpoint{ep}})
+	})
+	integrationApplyChanges(t, p, &plan.Changes{Create: []*endpoint.Endpoint{ep}})
+	integrationApplyChanges(t, p, &plan.Changes{Create: []*endpoint.Endpoint{ep}})
+	integrationAssertRecordExists(t, p, "retry.integration.test", "A", "1.1.1.1")
+}
+
 func TestIntegration_Delete(t *testing.T) {
 	p := newIntegrationProvider(t)
 	ep := NewEndpoint("delete.integration.test", []string{"1.1.1.1"}, "A", 3600, nil)
