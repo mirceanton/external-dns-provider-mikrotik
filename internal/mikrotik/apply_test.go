@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"sigs.k8s.io/external-dns/endpoint"
@@ -17,18 +19,33 @@ import (
 
 // fakeRouter is an in-memory RouterOS static DNS table that rejects writes to selected records
 type fakeRouter struct {
+	mu         sync.Mutex // held while serving a request, which can outlive the client's call if that is cancelled
 	records    []DNSRecord
 	failCreate []string // names of the records that cannot be created
 	failDelete []string // IDs of the records that cannot be deleted
 	onFailure  func()   // called when a write is rejected
+
+	// intercept is called before each request, and rejects it by returning true
+	intercept func(r *http.Request) bool
 }
 
 func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	reject := func() {
 		if f.onFailure != nil {
 			f.onFailure()
 		}
 		w.WriteHeader(http.StatusBadRequest)
+	}
+	rejectDuplicate := func() {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"detail":"failure: entry already exists","error":400,"message":"Bad Request"}`))
+	}
+	if f.intercept != nil && f.intercept(r) {
+		reject()
+		return
 	}
 
 	switch r.Method {
@@ -47,9 +64,28 @@ func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject()
 			return
 		}
+		if f.conflicts(record) {
+			rejectDuplicate()
+			return
+		}
 		record.ID = "new-" + record.Name
 		f.records = append(f.records, record)
 		_ = json.NewEncoder(w).Encode(record)
+	case http.MethodPatch:
+		id := strings.TrimPrefix(r.URL.Path, "/rest/ip/dns/static/")
+		i := slices.IndexFunc(f.records, func(record DNSRecord) bool { return record.ID == id })
+		if i < 0 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		updated := f.records[i]
+		_ = json.NewDecoder(r.Body).Decode(&updated) // only overwrites the fields in the request
+		if f.conflicts(updated) {
+			rejectDuplicate()
+			return
+		}
+		f.records[i] = updated
+		_ = json.NewEncoder(w).Encode(updated)
 	case http.MethodDelete:
 		id := strings.TrimPrefix(r.URL.Path, "/rest/ip/dns/static/")
 		if slices.Contains(f.failDelete, id) {
@@ -58,6 +94,17 @@ func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		f.records = slices.DeleteFunc(f.records, func(record DNSRecord) bool { return record.ID == id })
 	}
+}
+
+// conflicts tells whether RouterOS rejects a record because of another one. Of the records with the same
+// name, type and target, it allows one that is enabled and one that is disabled. Other settings don't matter.
+func (f *fakeRouter) conflicts(record DNSRecord) bool {
+	key := func(r DNSRecord) DNSRecord {
+		return DNSRecord{Name: r.Name, Type: r.Type, Address: r.Address, Text: r.Text, Disabled: strconv.FormatBool(r.Disabled == "true")}
+	}
+	return slices.ContainsFunc(f.records, func(other DNSRecord) bool {
+		return other.ID != record.ID && key(other) == key(record)
+	})
 }
 
 // ids returns the sorted IDs of the records on the router
@@ -170,8 +217,8 @@ func TestMikrotikProvider_ApplyChanges_ContinuesPastFailures(t *testing.T) {
 				UpdateNew: []*endpoint.Endpoint{a("bad.com", "2.2.2.2"), ownership("bad.com", "new")},
 			},
 			expectedIDs: []string{"bad", "bad-txt"},
-			expectedError: "1 of 4 changes failed: [delete A bad.com: request failed: 400 Bad Request]; " +
-				"skipped: [delete TXT txt-bad.com, create TXT txt-bad.com, create A bad.com]; succeeded: []",
+			expectedError: "1 of 3 changes failed: [delete A bad.com: request failed: 400 Bad Request]; " +
+				"skipped: [update TXT txt-bad.com, create A bad.com]; succeeded: []",
 		},
 		{
 			name:   "a record is not created without its ownership record",
@@ -229,5 +276,137 @@ func TestMikrotikProvider_ApplyChanges_CancellationKeepsEarlierFailures(t *testi
 	}
 	if want := "skipped: [create A r3.com, create A r4.com]; succeeded: [create A r0.com]"; err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("Expected error to contain %q, got %v", want, err)
+	}
+}
+
+// An update that keeps the owned record in place must never leave it without an ownership record:
+// not when replacing the ownership record fails, and not when the context ends along the way.
+func TestMikrotikProvider_ApplyChanges_UpdateKeepsOwnership(t *testing.T) {
+	endpoints := func(text, comment string, targets ...string) []*endpoint.Endpoint {
+		providerSpecific := []map[string]string{{"comment": comment}}
+		return []*endpoint.Endpoint{
+			NewEndpoint("x.com", targets, "A", 3600, providerSpecific),
+			NewEndpoint("txt-x.com", []string{text}, "TXT", 0, providerSpecific).WithLabel(endpoint.OwnedRecordLabelKey, "x.com"),
+		}
+	}
+	changes := map[string]*plan.Changes{
+		"new text": {
+			UpdateOld: endpoints("old", "c", "1.1.1.1"),
+			UpdateNew: endpoints("new", "c", "1.1.1.1", "2.2.2.2"),
+		},
+		"new metadata": {
+			UpdateOld: endpoints("old", "c", "1.1.1.1"),
+			UpdateNew: endpoints("old", "d", "1.1.1.1"),
+		},
+	}
+
+	for name, change := range changes {
+		// Cut the batch short at every possible request, by an error or by cancellation
+		for failAt := range 12 {
+			for _, cancelled := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/request %d/cancelled %t", name, failAt, cancelled), func(t *testing.T) {
+					ctx, cancel := context.WithCancel(t.Context())
+					defer cancel()
+
+					router := &fakeRouter{records: []DNSRecord{
+						{ID: "a", Name: "x.com", Type: "A", Address: "1.1.1.1", TTL: "1h", Comment: "c"},
+						{ID: "txt", Name: "txt-x.com", Type: "TXT", Text: "old", TTL: "0s", Comment: "c"},
+					}}
+					has := func(recordType string) bool {
+						return slices.ContainsFunc(router.records, func(r DNSRecord) bool { return r.Type == recordType })
+					}
+
+					requests := 0
+					router.intercept = func(*http.Request) bool {
+						if has("A") && !has("TXT") {
+							t.Errorf("Ownership record missing before request %d: %+v", requests, router.records)
+						}
+						requests++
+						if requests-1 != failAt {
+							return false
+						}
+						if cancelled {
+							cancel()
+							return false
+						}
+						return true
+					}
+
+					err := router.newProvider(t).ApplyChanges(ctx, change)
+
+					router.mu.Lock()
+					defer router.mu.Unlock()
+					if !has("TXT") && has("A") {
+						t.Errorf("Ownership record missing in the end: %+v", router.records)
+					}
+					if failAt >= requests && err != nil {
+						t.Errorf("Expected no error, got %v", err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestMikrotikApiClient_UpdateRecordFromEndpoint(t *testing.T) {
+	txt := func(text string, ttl int64, props map[string]string) *endpoint.Endpoint {
+		return NewEndpoint("txt-x.com", []string{text}, "TXT", ttl, []map[string]string{props})
+	}
+	record := func(id, text, ttl, comment, disabled string) DNSRecord {
+		return DNSRecord{ID: id, Name: "txt-x.com", Type: "TXT", Text: text, TTL: ttl, Comment: comment, Disabled: disabled}
+	}
+
+	tests := []struct {
+		name     string
+		records  []DNSRecord
+		old, new *endpoint.Endpoint
+		expected []DNSRecord
+	}{
+		{
+			name:     "changes the text and leaves records with another text alone",
+			records:  []DNSRecord{record("other", "other", "1h", "", "false"), record("txt", "old", "1h", "", "false")},
+			old:      txt("old", 3600, nil),
+			new:      txt("new", 3600, nil),
+			expected: []DNSRecord{record("other", "other", "1h", "", "false"), record("txt", "new", "1h", "", "false")},
+		},
+		{
+			name:     "changes and clears settings",
+			records:  []DNSRecord{record("txt", "old", "1h", "c", "true")},
+			old:      txt("old", 3600, map[string]string{"comment": "c", "disabled": "true"}),
+			new:      txt("old", 7200, nil),
+			expected: []DNSRecord{record("txt", "old", "2h", "", "false")},
+		},
+		{
+			name:     "creates a record that is gone",
+			old:      txt("old", 3600, nil),
+			new:      txt("new", 3600, nil),
+			expected: []DNSRecord{record("new-txt-x.com", "new", "1h", "", "")},
+		},
+		{
+			name:     "keeps a record that is already up to date and removes the old one",
+			records:  []DNSRecord{record("txt", "old", "1h", "", "false"), record("up-to-date", "new", "1h", "", "false")},
+			old:      txt("old", 3600, nil),
+			new:      txt("new", 3600, nil),
+			expected: []DNSRecord{record("up-to-date", "new", "1h", "", "false")},
+		},
+		{
+			name:     "removes a disabled duplicate",
+			records:  []DNSRecord{record("disabled", "old", "1h", "", "true"), record("enabled", "old", "1h", "", "false")},
+			old:      txt("old", 3600, nil),
+			new:      txt("old", 7200, nil),
+			expected: []DNSRecord{record("disabled", "old", "2h", "", "false")},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router := &fakeRouter{records: tt.records}
+			if err := router.newProvider(t).client.UpdateRecordFromEndpoint(t.Context(), tt.old, tt.new); err != nil {
+				t.Fatalf("Expected no error, got %v", err)
+			}
+			if !slices.Equal(router.records, tt.expected) {
+				t.Errorf("Expected records %+v, got %+v", tt.expected, router.records)
+			}
+		})
 	}
 }

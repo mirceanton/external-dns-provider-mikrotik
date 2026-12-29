@@ -1,6 +1,7 @@
 package mikrotik
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"regexp"
@@ -232,6 +233,43 @@ func (r *DNSRecord) isEquivalentTo(other *DNSRecord) bool {
 		return false
 	}
 	return a == b
+}
+
+// changedFields returns the API fields, by name, to set on this record to make it equivalent to the desired one.
+// Fields that are only set on this record are returned as empty strings, which clears them.
+func (r *DNSRecord) changedFields(desired *DNSRecord) (map[string]string, error) {
+	current, err := r.apiFields()
+	if err != nil {
+		return nil, err
+	}
+	fields, err := desired.apiFields()
+	if err != nil {
+		return nil, err
+	}
+
+	for name, value := range current {
+		if desiredValue, ok := fields[name]; !ok {
+			fields[name] = ""
+		} else if desiredValue == value {
+			delete(fields, name)
+		}
+	}
+	return fields, nil
+}
+
+// apiFields returns the non-empty fields of the normalized record by their name in the API
+func (r *DNSRecord) apiFields() (map[string]string, error) {
+	normalized, err := r.normalized()
+	if err != nil {
+		return nil, err
+	}
+	data, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, err
+	}
+	fields := map[string]string{}
+	err = json.Unmarshal(data, &fields)
+	return fields, err
 }
 
 // normalized returns a copy of the record with no ID and with all values in a canonical format

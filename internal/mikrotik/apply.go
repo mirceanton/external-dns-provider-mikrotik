@@ -12,6 +12,7 @@ import (
 const (
 	actionCreate = "create"
 	actionDelete = "delete"
+	actionUpdate = "update"
 )
 
 // applyError is returned when a batch of changes was only partially applied.
@@ -46,7 +47,7 @@ func (e *applyError) Unwrap() []error {
 
 // changeBatch applies changes one by one and keeps track of their outcome.
 // Changes only wait for the ones applied before them, so the order matters: deletes go before creates,
-// ownership records are deleted after the records they belong to, and created before them.
+// ownership records are deleted or updated after deleting the records they belong to, and before creating them.
 type changeBatch struct {
 	result applyError
 	// blocked holds the DNS names whose remaining creates and ownership changes must wait for the next sync.
