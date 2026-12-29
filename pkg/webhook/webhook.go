@@ -103,8 +103,7 @@ func (p *Webhook) Records(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	records, err := p.provider.Records(ctx)
 	if err != nil {
-		requestLog(r).WithField(logFieldError, err).Error("error getting records")
-		w.WriteHeader(http.StatusInternalServerError)
+		internalServerError(w, r, "error getting records", err)
 		return
 	}
 
@@ -149,8 +148,7 @@ func (p *Webhook) ApplyChanges(w http.ResponseWriter, r *http.Request) {
 	requestLog(r).Debugf("requesting apply changes, create: %d , updateOld: %d, updateNew: %d, delete: %d",
 		len(changes.Create), len(changes.UpdateOld), len(changes.UpdateNew), len(changes.Delete))
 	if err := p.provider.ApplyChanges(ctx, &changes); err != nil {
-		w.Header().Set(contentTypeHeader, contentTypePlaintext)
-		w.WriteHeader(http.StatusInternalServerError)
+		internalServerError(w, r, "error applying changes", err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -183,8 +181,7 @@ func (p *Webhook) AdjustEndpoints(w http.ResponseWriter, r *http.Request) {
 	log.Debugf("requesting adjust endpoints count: %d", len(pve))
 	pve, err := p.provider.AdjustEndpoints(pve)
 	if err != nil {
-		w.Header().Set(contentTypeHeader, contentTypePlaintext)
-		w.WriteHeader(http.StatusInternalServerError)
+		internalServerError(w, r, "error adjusting endpoints", err)
 		return
 	}
 	out, _ := json.Marshal(&pve)
@@ -205,8 +202,7 @@ func (p *Webhook) Negotiate(w http.ResponseWriter, r *http.Request) {
 
 	b, err := json.Marshal(p.provider.GetDomainFilter())
 	if err != nil {
-		log.Errorf("failed to marshal domain filter, request method: %s, request path: %s", r.Method, r.URL.Path)
-		w.WriteHeader(http.StatusInternalServerError)
+		internalServerError(w, r, "error encoding domain filter", err)
 		return
 	}
 
@@ -215,6 +211,18 @@ func (p *Webhook) Negotiate(w http.ResponseWriter, r *http.Request) {
 		requestLog(r).WithField(logFieldError, writeError).Error("error writing response")
 		w.WriteHeader(http.StatusInternalServerError)
 		return
+	}
+}
+
+// internalServerError logs err and reports it to the client in a plaintext 500 response.
+func internalServerError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	requestLog(r).WithField(logFieldError, err).Error(msg)
+
+	w.Header().Set(contentTypeHeader, contentTypePlaintext)
+	w.WriteHeader(http.StatusInternalServerError)
+	// Not fatal: the client may have disconnected already
+	if _, writeErr := fmt.Fprintf(w, "%s: %v", msg, err); writeErr != nil {
+		requestLog(r).WithField(logFieldError, writeErr).Error("error writing error message to response writer")
 	}
 }
 
