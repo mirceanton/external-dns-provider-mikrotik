@@ -39,6 +39,20 @@ This is problematic because, even though we can create an `Endpoint` with no nam
 
 See mirceanton/external-dns-provider-mikrotik#166
 
+### Large Zones
+
+RouterOS API calls are made one at a time: one request for each target to create, and for deletions a lookup per endpoint plus one request per target. Applying many changes at once can take longer than the 15 seconds that ExternalDNS waits for the webhook by default.
+
+When that happens, the webhook stops applying changes and ExternalDNS exits with an error. The changes that were already made are kept, and the rest are picked up once its container restarts. To let large batches finish in one go, raise the ExternalDNS timeouts. The total time allowed is the sum of the two:
+
+```yaml
+extraArgs:
+  - --webhook-provider-read-timeout=30s # default: 5s
+  - --webhook-provider-write-timeout=30s # default: 10s
+```
+
+If you set `SERVER_WRITE_TIMEOUT` on the webhook, make sure it is not shorter than that total.
+
 ### PTR Records
 
 RouterOS cannot store static `PTR` records. Instead, it automatically answers `PTR` queries based on the static `A`/`AAAA` records.

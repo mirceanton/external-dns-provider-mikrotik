@@ -1075,3 +1075,35 @@ func TestExternalDNSEndpointToDNSRecord(t *testing.T) {
 		})
 	}
 }
+
+func TestDNSRecordIsEquivalentTo(t *testing.T) {
+	base := DNSRecord{Name: "a.example.com", Type: "AAAA", Address: "2001:db8::1", TTL: "1h", Comment: "c", AddressList: "l", MatchSubdomain: "true"}
+	tests := []struct {
+		name     string
+		mutate   func(r *DNSRecord)
+		expected bool
+	}{
+		{"identical", func(r *DNSRecord) {}, true},
+		{"ID is ignored", func(r *DNSRecord) { r.ID = "*1" }, true},
+		{"equivalent TTL", func(r *DNSRecord) { r.TTL = "60m" }, true},
+		{"equivalent IPv6 address", func(r *DNSRecord) { r.Address = "2001:DB8:0:0::1" }, true},
+		{"unset flag equals false", func(r *DNSRecord) { r.Disabled = "false" }, true},
+		{"different address", func(r *DNSRecord) { r.Address = "2001:db8::2" }, false},
+		{"different TTL", func(r *DNSRecord) { r.TTL = "2h" }, false},
+		{"invalid TTL", func(r *DNSRecord) { r.TTL = "bogus" }, false},
+		{"different comment", func(r *DNSRecord) { r.Comment = "" }, false},
+		{"different regexp", func(r *DNSRecord) { r.Regexp = ".*" }, false},
+		{"different address list", func(r *DNSRecord) { r.AddressList = "" }, false},
+		{"different match-subdomain", func(r *DNSRecord) { r.MatchSubdomain = "" }, false},
+		{"different disabled", func(r *DNSRecord) { r.Disabled = "true" }, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			other := base
+			tt.mutate(&other)
+			if got := base.isEquivalentTo(&other); got != tt.expected {
+				t.Errorf("Expected %v, got %v", tt.expected, got)
+			}
+		})
+	}
+}

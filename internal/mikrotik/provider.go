@@ -3,12 +3,17 @@ package mikrotik
 import (
 	"context"
 	"fmt"
+	"slices"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"sigs.k8s.io/external-dns/endpoint"
 	"sigs.k8s.io/external-dns/plan"
 	"sigs.k8s.io/external-dns/provider"
 )
+
+// startupCheckTimeout bounds the connectivity check done at startup, which has no caller-provided context.
+const startupCheckTimeout = 30 * time.Second
 
 // MikrotikProvider is a helper class for working with mikrotik
 type MikrotikProvider struct {
@@ -27,7 +32,9 @@ func NewMikrotikProvider(domainFilter *endpoint.DomainFilter, defaults *Mikrotik
 	}
 
 	// Ensure the Client can connect to the API by fetching system info
-	info, err := client.GetSystemInfo()
+	ctx, cancel := context.WithTimeout(context.Background(), startupCheckTimeout)
+	defer cancel()
+	info, err := client.GetSystemInfo(ctx)
 	if err != nil {
 		log.Errorf("failed to connect to the MikroTik RouterOS API Endpoint: %v", err)
 		return nil, err
@@ -46,7 +53,7 @@ func NewMikrotikProvider(domainFilter *endpoint.DomainFilter, defaults *Mikrotik
 // Records returns the list of all DNS records.
 func (p *MikrotikProvider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 	// Get all managed records (no name filter)
-	records, err := p.client.GetDNSRecords(DNSRecordFilter{})
+	records, err := p.client.GetDNSRecords(ctx, DNSRecordFilter{})
 	if err != nil {
 		return nil, err
 	}
@@ -65,6 +72,7 @@ func (p *MikrotikProvider) Records(ctx context.Context) ([]*endpoint.Endpoint, e
 }
 
 // ApplyChanges applies a given set of changes in the DNS provider.
+// It stops at the first failed request, including when ctx is cancelled, so a batch may be partially applied.
 func (p *MikrotikProvider) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
 	changes, err := p.filterChanges(changes)
 	if err != nil {
@@ -72,18 +80,34 @@ func (p *MikrotikProvider) ApplyChanges(ctx context.Context, changes *plan.Chang
 	}
 
 	for _, endpoint := range append(changes.UpdateOld, changes.Delete...) {
-		if err := p.client.DeleteRecordsFromEndpoint(endpoint); err != nil {
+		if err := p.client.DeleteRecordsFromEndpoint(ctx, endpoint); err != nil {
 			return err
 		}
 	}
 
-	for _, endpoint := range append(changes.Create, changes.UpdateNew...) {
-		if _, err := p.client.CreateRecordsFromEndpoint(endpoint); err != nil {
+	// The TXT registry appends its ownership records after the records they belong to. Create them
+	// first instead: external-dns recovers from an ownership record with no matching record, but if
+	// the apply is interrupted the other way around, it never manages the unowned record again.
+	creates := slices.Concat(changes.Create, changes.UpdateNew)
+	slices.SortStableFunc(creates, func(a, b *endpoint.Endpoint) int {
+		return createPriority(a) - createPriority(b)
+	})
+	for _, endpoint := range creates {
+		if _, err := p.client.CreateRecordsFromEndpoint(ctx, endpoint); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// createPriority returns the position of an endpoint in the creation order, lowest first.
+// The TXT registry labels its ownership records, which tells them apart from regular TXT records.
+func createPriority(ep *endpoint.Endpoint) int {
+	if _, isOwnershipRecord := ep.Labels[endpoint.OwnedRecordLabelKey]; isOwnershipRecord {
+		return 0
+	}
+	return 1
 }
 
 // AdjustEndpoints drops the desired endpoints that RouterOS cannot store, before they reach the plan.
@@ -400,6 +424,7 @@ func (p *MikrotikProvider) diffEndpoints(oldEndpoint, newEndpoint *endpoint.Endp
 		Targets:          toAdd,
 		RecordTTL:        newEndpoint.RecordTTL,
 		ProviderSpecific: newEndpoint.ProviderSpecific,
+		Labels:           newEndpoint.Labels,
 	}
 	if len(toAdd) == 0 {
 		log.Debug("No targets to add, returning nil for add endpoint")

@@ -3,6 +3,7 @@ package webhook
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 
 	log "github.com/sirupsen/logrus"
@@ -137,6 +138,12 @@ func (p *Webhook) ApplyChanges(w http.ResponseWriter, r *http.Request) {
 		}
 		requestLog(r).WithField(logFieldError, err).Info(errMsg)
 		return
+	}
+
+	// The JSON decoder may stop before the end of the body, but net/http only cancels
+	// the request context on client disconnect once the body has been fully read.
+	if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		requestLog(r).WithField(logFieldError, err).Warn("error draining request body")
 	}
 
 	requestLog(r).Debugf("requesting apply changes, create: %d , updateOld: %d, updateNew: %d, delete: %d",

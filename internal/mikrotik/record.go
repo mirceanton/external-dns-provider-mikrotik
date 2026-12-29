@@ -218,6 +218,50 @@ func (r *DNSRecord) toExternalDNSTarget() (string, error) {
 	}
 }
 
+// isEquivalentTo tells whether two records have the same effect on the router, ignoring their IDs
+// and any differences in how RouterOS formats the values it returns.
+func (r *DNSRecord) isEquivalentTo(other *DNSRecord) bool {
+	a, err := r.normalized()
+	if err != nil {
+		log.Warnf("failed to normalize DNS record %+v: %v", r, err)
+		return false
+	}
+	b, err := other.normalized()
+	if err != nil {
+		log.Warnf("failed to normalize DNS record %+v: %v", other, err)
+		return false
+	}
+	return a == b
+}
+
+// normalized returns a copy of the record with no ID and with all values in a canonical format
+func (r DNSRecord) normalized() (DNSRecord, error) {
+	r.ID = ""
+
+	ttl, err := MikrotikTTLtoEndpointTTL(r.TTL)
+	if err != nil {
+		return DNSRecord{}, err
+	}
+	if r.TTL, err = EndpointTTLtoMikrotikTTL(ttl); err != nil {
+		return DNSRecord{}, err
+	}
+
+	// IPv6 addresses can be written in several ways
+	if ip := net.ParseIP(r.Address); ip != nil {
+		r.Address = ip.String()
+	}
+
+	// RouterOS may report flags explicitly even if they were never set
+	if r.Disabled == "" {
+		r.Disabled = "false"
+	}
+	if r.MatchSubdomain == "" {
+		r.MatchSubdomain = "false"
+	}
+
+	return r, nil
+}
+
 // ================================================================================================
 // UTILS
 // ================================================================================================
