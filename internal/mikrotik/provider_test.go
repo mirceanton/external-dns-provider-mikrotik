@@ -3,8 +3,12 @@ package mikrotik
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"sigs.k8s.io/external-dns/endpoint"
@@ -761,5 +765,44 @@ func TestMikrotikProvider_ApplyChanges(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMikrotikProvider_ApplyChanges_StopsWhenContextIsCancelled(t *testing.T) {
+	const cancelAfter = 2
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Drain the body so that the server notices the client going away
+		_, _ = io.Copy(io.Discard, r.Body)
+		if requests.Add(1) == cancelAfter {
+			// Cancel while this request is in flight and never answer it
+			cancel()
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	client, err := NewMikrotikClient(&MikrotikConnectionConfig{BaseUrl: server.URL}, &MikrotikDefaults{})
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+	provider := &MikrotikProvider{client: client}
+
+	changes := &plan.Changes{}
+	for i := range 10 {
+		changes.Create = append(changes.Create, NewEndpoint(fmt.Sprintf("r%d.example.com", i), []string{"1.1.1.1"}, "A", 3600, nil))
+	}
+
+	if err := provider.ApplyChanges(ctx, changes); !errors.Is(err, context.Canceled) {
+		t.Errorf("Expected context.Canceled, got %v", err)
+	}
+	if got := requests.Load(); got != cancelAfter {
+		t.Errorf("Expected %d requests to reach the router, got %d", cancelAfter, got)
 	}
 }

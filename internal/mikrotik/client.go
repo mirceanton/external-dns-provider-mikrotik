@@ -4,6 +4,7 @@ package mikrotik
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -108,11 +109,11 @@ func NewMikrotikClient(config *MikrotikConnectionConfig, defaults *MikrotikDefau
 }
 
 // GetSystemInfo fetches system information from the MikroTik API
-func (c *MikrotikApiClient) GetSystemInfo() (*MikrotikSystemInfo, error) {
+func (c *MikrotikApiClient) GetSystemInfo(ctx context.Context) (*MikrotikSystemInfo, error) {
 	log.Debugf("fetching system information.")
 
 	// Send the request
-	resp, err := c.doRequest(http.MethodGet, "system/resource", "", nil)
+	resp, err := c.doRequest(ctx, http.MethodGet, "system/resource", "", nil)
 	if err != nil {
 		log.Errorf("error fetching system info: %v", err)
 		return nil, err
@@ -131,11 +132,11 @@ func (c *MikrotikApiClient) GetSystemInfo() (*MikrotikSystemInfo, error) {
 }
 
 // GetDNSRecordsByName fetches DNS records filtered by name and type from the MikroTik API
-func (c *MikrotikApiClient) GetDNSRecords(filter DNSRecordFilter) ([]DNSRecord, error) {
+func (c *MikrotikApiClient) GetDNSRecords(ctx context.Context, filter DNSRecordFilter) ([]DNSRecord, error) {
 	log.Debugf("fetching DNS records matching Name='%s' and Type='%s'", filter.Name, filter.Type)
 
 	// Send the request
-	resp, err := c.doRequest(http.MethodGet, "ip/dns/static", filter.toQueryParams(), nil)
+	resp, err := c.doRequest(ctx, http.MethodGet, "ip/dns/static", filter.toQueryParams(), nil)
 	if err != nil {
 		log.Errorf("error fetching DNS records: %v", err)
 		return nil, err
@@ -154,7 +155,7 @@ func (c *MikrotikApiClient) GetDNSRecords(filter DNSRecordFilter) ([]DNSRecord, 
 }
 
 // DeleteRecordsFromEndpoint deletes all DNS records associated with an endpoint
-func (c *MikrotikApiClient) DeleteRecordsFromEndpoint(ep *endpoint.Endpoint) error {
+func (c *MikrotikApiClient) DeleteRecordsFromEndpoint(ctx context.Context, ep *endpoint.Endpoint) error {
 	log.Infof("deleting DNS records for endpoint: %+v", ep)
 
 	if len(ep.Targets) == 0 {
@@ -163,7 +164,7 @@ func (c *MikrotikApiClient) DeleteRecordsFromEndpoint(ep *endpoint.Endpoint) err
 	}
 
 	// Find records that match this endpoint
-	allRecords, err := c.GetDNSRecords(DNSRecordFilter{Name: ep.DNSName, Type: ep.RecordType})
+	allRecords, err := c.GetDNSRecords(ctx, DNSRecordFilter{Name: ep.DNSName, Type: ep.RecordType})
 	if err != nil {
 		return fmt.Errorf("failed to get DNS records for %s::%s: %w", ep.RecordType, ep.DNSName, err)
 	}
@@ -181,7 +182,7 @@ func (c *MikrotikApiClient) DeleteRecordsFromEndpoint(ep *endpoint.Endpoint) err
 
 		if slices.Contains(ep.Targets, recordTarget) {
 			// TODO: Consider also matching by TTL and providerSpecific if provided in the endpoint
-			err := c.deleteDNSRecord(&record)
+			err := c.deleteDNSRecord(ctx, &record)
 			if err != nil {
 				log.Errorf("error deleting DNS record %s: %v", record.ID, err)
 				return err
@@ -193,7 +194,7 @@ func (c *MikrotikApiClient) DeleteRecordsFromEndpoint(ep *endpoint.Endpoint) err
 }
 
 // CreateRecordsFromEndpoint creates multiple DNS records in batch
-func (c *MikrotikApiClient) CreateRecordsFromEndpoint(ep *endpoint.Endpoint) ([]*DNSRecord, error) {
+func (c *MikrotikApiClient) CreateRecordsFromEndpoint(ctx context.Context, ep *endpoint.Endpoint) ([]*DNSRecord, error) {
 	log.Infof("creating DNS records for endpoint: %+v", ep)
 
 	if len(ep.Targets) == 0 {
@@ -209,7 +210,7 @@ func (c *MikrotikApiClient) CreateRecordsFromEndpoint(ep *endpoint.Endpoint) ([]
 
 	createdRecords := []*DNSRecord{}
 	for _, record := range records {
-		created, err := c.createDNSRecord(record)
+		created, err := c.createDNSRecord(ctx, record)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create DNS record: %w", err)
 		}
@@ -221,7 +222,7 @@ func (c *MikrotikApiClient) CreateRecordsFromEndpoint(ep *endpoint.Endpoint) ([]
 }
 
 // createDNSRecord creates a single DNS record
-func (c *MikrotikApiClient) createDNSRecord(record *DNSRecord) (*DNSRecord, error) {
+func (c *MikrotikApiClient) createDNSRecord(ctx context.Context, record *DNSRecord) (*DNSRecord, error) {
 	log.Infof("creating DNS record: %+v", record)
 
 	// Enforce Default TTL
@@ -247,7 +248,7 @@ func (c *MikrotikApiClient) createDNSRecord(record *DNSRecord) (*DNSRecord, erro
 	}
 
 	// Send the request
-	resp, err := c.doRequest(http.MethodPut, "ip/dns/static", "", bytes.NewReader(jsonBody))
+	resp, err := c.doRequest(ctx, http.MethodPut, "ip/dns/static", "", bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, fmt.Errorf("error creating DNS record: %w", err)
 	}
@@ -264,10 +265,10 @@ func (c *MikrotikApiClient) createDNSRecord(record *DNSRecord) (*DNSRecord, erro
 }
 
 // deleteDNSRecord deletes a single DNS record
-func (c *MikrotikApiClient) deleteDNSRecord(record *DNSRecord) error {
+func (c *MikrotikApiClient) deleteDNSRecord(ctx context.Context, record *DNSRecord) error {
 	log.Infof("deleting DNS record (ID: %s)", record.ID)
 
-	resp, err := c.doRequest(http.MethodDelete, fmt.Sprintf("ip/dns/static/%s", record.ID), "", nil)
+	resp, err := c.doRequest(ctx, http.MethodDelete, fmt.Sprintf("ip/dns/static/%s", record.ID), "", nil)
 	if err != nil {
 		log.Errorf("error deleting DNS record %s: %v", record.ID, err)
 		return err
@@ -280,7 +281,8 @@ func (c *MikrotikApiClient) deleteDNSRecord(record *DNSRecord) error {
 
 // doRequest sends an HTTP request to the MikroTik API with credentials
 // queryString will be appended to the path as-is (should already be encoded)
-func (c *MikrotikApiClient) doRequest(method, path string, queryString string, body io.Reader) (*http.Response, error) {
+// The request is aborted as soon as ctx is cancelled or its deadline expires.
+func (c *MikrotikApiClient) doRequest(ctx context.Context, method, path string, queryString string, body io.Reader) (*http.Response, error) {
 	// Build URL with query parameters
 	baseURL := fmt.Sprintf("%s/rest/%s", c.BaseUrl, path)
 
@@ -291,7 +293,7 @@ func (c *MikrotikApiClient) doRequest(method, path string, queryString string, b
 
 	log.Debugf("sending %s request to: %s", method, baseURL)
 
-	req, err := http.NewRequest(method, baseURL, body)
+	req, err := http.NewRequestWithContext(ctx, method, baseURL, body)
 	if err != nil {
 		log.Errorf("failed to create HTTP request: %v", err)
 		return nil, err

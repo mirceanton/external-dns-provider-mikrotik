@@ -183,7 +183,7 @@ func TestGetSystemInfo(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create client: %v", err)
 			}
-			info, err := client.GetSystemInfo()
+			info, err := client.GetSystemInfo(t.Context())
 
 			if tc.expectedError {
 				if err == nil {
@@ -323,7 +323,7 @@ func TestGetDNSRecordsByName(t *testing.T) {
 				t.Fatalf("Failed to create client: %v", err)
 			}
 
-			records, err := client.GetDNSRecords(DNSRecordFilter{
+			records, err := client.GetDNSRecords(t.Context(), DNSRecordFilter{
 				Name: tc.targetName,
 			})
 
@@ -626,7 +626,7 @@ func TestDeleteDNSRecords(t *testing.T) {
 				t.Fatalf("Failed to create client: %v", err)
 			}
 
-			err = client.DeleteRecordsFromEndpoint(tc.endpoint)
+			err = client.DeleteRecordsFromEndpoint(t.Context(), tc.endpoint)
 
 			if tc.expectError {
 				if err == nil {
@@ -747,7 +747,7 @@ func TestCreateDNSRecords(t *testing.T) {
 				t.Fatalf("Failed to create client: %v", err)
 			}
 
-			records, err := client.CreateRecordsFromEndpoint(tc.endpoint)
+			records, err := client.CreateRecordsFromEndpoint(t.Context(), tc.endpoint)
 
 			if tc.expectError {
 				if err == nil {
@@ -878,7 +878,7 @@ func TestDoRequest(t *testing.T) {
 				bodyReader = bytes.NewReader([]byte(tc.body))
 			}
 
-			resp, err := client.doRequest(tc.method, tc.path, "", bodyReader)
+			resp, err := client.doRequest(t.Context(), tc.method, tc.path, "", bodyReader)
 
 			if tc.expectError {
 				if err == nil {

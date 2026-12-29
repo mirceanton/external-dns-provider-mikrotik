@@ -3,12 +3,16 @@ package mikrotik
 import (
 	"context"
 	"fmt"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"sigs.k8s.io/external-dns/endpoint"
 	"sigs.k8s.io/external-dns/plan"
 	"sigs.k8s.io/external-dns/provider"
 )
+
+// startupCheckTimeout bounds the connectivity check done at startup, which has no caller-provided context.
+const startupCheckTimeout = 30 * time.Second
 
 // MikrotikProvider is a helper class for working with mikrotik
 type MikrotikProvider struct {
@@ -27,7 +31,9 @@ func NewMikrotikProvider(domainFilter *endpoint.DomainFilter, defaults *Mikrotik
 	}
 
 	// Ensure the Client can connect to the API by fetching system info
-	info, err := client.GetSystemInfo()
+	ctx, cancel := context.WithTimeout(context.Background(), startupCheckTimeout)
+	defer cancel()
+	info, err := client.GetSystemInfo(ctx)
 	if err != nil {
 		log.Errorf("failed to connect to the MikroTik RouterOS API Endpoint: %v", err)
 		return nil, err
@@ -46,7 +52,7 @@ func NewMikrotikProvider(domainFilter *endpoint.DomainFilter, defaults *Mikrotik
 // Records returns the list of all DNS records.
 func (p *MikrotikProvider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
 	// Get all managed records (no name filter)
-	records, err := p.client.GetDNSRecords(DNSRecordFilter{})
+	records, err := p.client.GetDNSRecords(ctx, DNSRecordFilter{})
 	if err != nil {
 		return nil, err
 	}
@@ -65,6 +71,7 @@ func (p *MikrotikProvider) Records(ctx context.Context) ([]*endpoint.Endpoint, e
 }
 
 // ApplyChanges applies a given set of changes in the DNS provider.
+// It stops at the first failed request, including when ctx is cancelled, so a batch may be partially applied.
 func (p *MikrotikProvider) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
 	changes, err := p.filterChanges(changes)
 	if err != nil {
@@ -72,13 +79,13 @@ func (p *MikrotikProvider) ApplyChanges(ctx context.Context, changes *plan.Chang
 	}
 
 	for _, endpoint := range append(changes.UpdateOld, changes.Delete...) {
-		if err := p.client.DeleteRecordsFromEndpoint(endpoint); err != nil {
+		if err := p.client.DeleteRecordsFromEndpoint(ctx, endpoint); err != nil {
 			return err
 		}
 	}
 
 	for _, endpoint := range append(changes.Create, changes.UpdateNew...) {
-		if _, err := p.client.CreateRecordsFromEndpoint(endpoint); err != nil {
+		if _, err := p.client.CreateRecordsFromEndpoint(ctx, endpoint); err != nil {
 			return err
 		}
 	}
