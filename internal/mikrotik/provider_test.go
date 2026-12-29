@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -804,5 +805,45 @@ func TestMikrotikProvider_ApplyChanges_StopsWhenContextIsCancelled(t *testing.T)
 	}
 	if got := requests.Load(); got != cancelAfter {
 		t.Errorf("Expected %d requests to reach the router, got %d", cancelAfter, got)
+	}
+}
+
+func TestMikrotikProvider_ApplyChanges_CreatesOwnershipRecordsFirst(t *testing.T) {
+	var created []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var record DNSRecord
+		if err := json.NewDecoder(r.Body).Decode(&record); err != nil {
+			t.Errorf("Failed to decode request: %v", err)
+		}
+		created = append(created, record.Name)
+		_ = json.NewEncoder(w).Encode(record)
+	}))
+	defer server.Close()
+
+	client, err := NewMikrotikClient(&MikrotikConnectionConfig{BaseUrl: server.URL}, &MikrotikDefaults{})
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+	provider := &MikrotikProvider{client: client}
+
+	ownership := func(name, ownedRecord string) *endpoint.Endpoint {
+		return NewEndpoint(name, []string{"heritage=external-dns"}, "TXT", 0, nil).
+			WithLabel(endpoint.OwnedRecordLabelKey, ownedRecord)
+	}
+	err = provider.ApplyChanges(t.Context(), &plan.Changes{
+		Create: []*endpoint.Endpoint{
+			NewEndpoint("a.example.com", []string{"1.1.1.1"}, "A", 0, nil),
+			NewEndpoint("txt.example.com", []string{"regular record"}, "TXT", 0, nil),
+			ownership("k8s.a-a.example.com", "a.example.com"),
+			ownership("k8s.txt-txt.example.com", "txt.example.com"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Expected no error, got %v", err)
+	}
+
+	expected := []string{"k8s.a-a.example.com", "k8s.txt-txt.example.com", "a.example.com", "txt.example.com"}
+	if !slices.Equal(created, expected) {
+		t.Errorf("Expected creation order %v, got %v", expected, created)
 	}
 }

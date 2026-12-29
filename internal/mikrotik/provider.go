@@ -3,6 +3,7 @@ package mikrotik
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -84,13 +85,29 @@ func (p *MikrotikProvider) ApplyChanges(ctx context.Context, changes *plan.Chang
 		}
 	}
 
-	for _, endpoint := range append(changes.Create, changes.UpdateNew...) {
+	// The TXT registry appends its ownership records after the records they belong to. Create them
+	// first instead: external-dns recovers from an ownership record with no matching record, but if
+	// the apply is interrupted the other way around, it never manages the unowned record again.
+	creates := slices.Concat(changes.Create, changes.UpdateNew)
+	slices.SortStableFunc(creates, func(a, b *endpoint.Endpoint) int {
+		return createPriority(a) - createPriority(b)
+	})
+	for _, endpoint := range creates {
 		if _, err := p.client.CreateRecordsFromEndpoint(ctx, endpoint); err != nil {
 			return err
 		}
 	}
 
 	return nil
+}
+
+// createPriority returns the position of an endpoint in the creation order, lowest first.
+// The TXT registry labels its ownership records, which tells them apart from regular TXT records.
+func createPriority(ep *endpoint.Endpoint) int {
+	if _, isOwnershipRecord := ep.Labels[endpoint.OwnedRecordLabelKey]; isOwnershipRecord {
+		return 0
+	}
+	return 1
 }
 
 // GetDomainFilter returns the domain filter for the provider.
@@ -390,6 +407,7 @@ func (p *MikrotikProvider) diffEndpoints(oldEndpoint, newEndpoint *endpoint.Endp
 		Targets:          toAdd,
 		RecordTTL:        newEndpoint.RecordTTL,
 		ProviderSpecific: newEndpoint.ProviderSpecific,
+		Labels:           newEndpoint.Labels,
 	}
 	if len(toAdd) == 0 {
 		log.Debug("No targets to add, returning nil for add endpoint")
