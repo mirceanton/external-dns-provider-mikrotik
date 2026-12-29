@@ -72,42 +72,37 @@ func (p *MikrotikProvider) Records(ctx context.Context) ([]*endpoint.Endpoint, e
 }
 
 // ApplyChanges applies a given set of changes in the DNS provider.
-// It stops at the first failed request, including when ctx is cancelled, so a batch may be partially applied.
+//
+// A failing change does not stop the unrelated ones: the returned error lists the outcome of each of them.
+// Changes that depend on a failed one are skipped, leaving them to the next sync.
+// If ctx ends, the remaining changes are skipped as well.
 func (p *MikrotikProvider) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
 	changes, err := p.filterChanges(changes)
 	if err != nil {
 		return fmt.Errorf("failed to process changes: %w", err)
 	}
 
-	for _, endpoint := range append(changes.UpdateOld, changes.Delete...) {
-		if err := p.client.DeleteRecordsFromEndpoint(ctx, endpoint); err != nil {
+	batch := &changeBatch{blocked: map[string]bool{}}
+
+	// external-dns recovers from an ownership record with no matching record, but it never manages
+	// a record that lost its ownership record again. So ownership records are deleted last, and
+	// are kept if deleting the record they belong to failed.
+	records, ownershipRecords := splitOwnershipRecords(slices.Concat(changes.UpdateOld, changes.Delete))
+	for _, ep := range slices.Concat(records, ownershipRecords) {
+		batch.apply(ctx, actionDelete, ep, p.client.DeleteRecordsFromEndpoint)
+	}
+
+	// For the same reason, ownership records are created first, and records only if that succeeded.
+	// Nothing is created for names with a failed delete either, to not mix the old and new state.
+	records, ownershipRecords = splitOwnershipRecords(slices.Concat(changes.Create, changes.UpdateNew))
+	for _, ep := range slices.Concat(ownershipRecords, records) {
+		batch.apply(ctx, actionCreate, ep, func(ctx context.Context, ep *endpoint.Endpoint) error {
+			_, err := p.client.CreateRecordsFromEndpoint(ctx, ep)
 			return err
-		}
+		})
 	}
 
-	// The TXT registry appends its ownership records after the records they belong to. Create them
-	// first instead: external-dns recovers from an ownership record with no matching record, but if
-	// the apply is interrupted the other way around, it never manages the unowned record again.
-	creates := slices.Concat(changes.Create, changes.UpdateNew)
-	slices.SortStableFunc(creates, func(a, b *endpoint.Endpoint) int {
-		return createPriority(a) - createPriority(b)
-	})
-	for _, endpoint := range creates {
-		if _, err := p.client.CreateRecordsFromEndpoint(ctx, endpoint); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-// createPriority returns the position of an endpoint in the creation order, lowest first.
-// The TXT registry labels its ownership records, which tells them apart from regular TXT records.
-func createPriority(ep *endpoint.Endpoint) int {
-	if _, isOwnershipRecord := ep.Labels[endpoint.OwnedRecordLabelKey]; isOwnershipRecord {
-		return 0
-	}
-	return 1
+	return batch.err()
 }
 
 // AdjustEndpoints drops the desired endpoints that RouterOS cannot store, before they reach the plan.
@@ -412,6 +407,7 @@ func (p *MikrotikProvider) diffEndpoints(oldEndpoint, newEndpoint *endpoint.Endp
 		DNSName:    oldEndpoint.DNSName,
 		RecordType: oldEndpoint.RecordType,
 		Targets:    toDelete,
+		Labels:     oldEndpoint.Labels,
 	}
 	if len(toDelete) == 0 {
 		log.Debug("No targets to delete, returning nil for delete endpoint")
