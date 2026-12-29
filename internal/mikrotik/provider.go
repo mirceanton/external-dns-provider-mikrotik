@@ -113,15 +113,21 @@ func (p *MikrotikProvider) ApplyChanges(ctx context.Context, changes *plan.Chang
 	return batch.err()
 }
 
-// AdjustEndpoints drops the desired endpoints that RouterOS cannot store, before they reach the plan.
+// AdjustEndpoints drops the desired endpoints that cannot be managed on RouterOS, before they reach the plan.
 //
 // RouterOS has no static PTR records: it answers PTR queries from the static A/AAAA entries instead.
 // If PTR endpoints (i.e. from --create-ptr) were planned, they would fail every batch they are part of.
+//
+// Static entries with a regexp have no name, which external-dns needs to recognize and own a record.
 func (p *MikrotikProvider) AdjustEndpoints(endpoints []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
 	adjusted := make([]*endpoint.Endpoint, 0, len(endpoints))
 	for _, ep := range endpoints {
 		if ep.RecordType == endpoint.RecordTypePTR {
 			log.Debugf("Ignoring PTR endpoint %s: RouterOS answers PTR queries from static A/AAAA records", ep.DNSName)
+			continue
+		}
+		if regexp := p.getProviderSpecificOrDefault(ep, "regexp", ""); regexp != "" {
+			log.Warnf("Ignoring %s endpoint %s: records with a regexp ('%s') are not supported, consider using match-subdomain instead", ep.RecordType, ep.DNSName, regexp)
 			continue
 		}
 		adjusted = append(adjusted, ep)

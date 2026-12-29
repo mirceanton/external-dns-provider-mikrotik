@@ -855,13 +855,18 @@ func TestMikrotikProvider_AdjustEndpoints(t *testing.T) {
 	ptrV4 := NewEndpoint("1.2.0.192.in-addr.arpa", []string{"a.example.com"}, "PTR", 3600, nil)
 	ptrV6 := NewEndpoint("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa", []string{"aaaa.example.com"}, "PTR", 3600, nil)
 
+	regexpCRD := NewEndpoint("crd.example.com", []string{"192.0.2.1"}, "A", 3600, []map[string]string{{"regexp": ".*"}})
+	regexpAnnotation := NewEndpoint("annotation.example.com", []string{"192.0.2.1"}, "A", 3600, []map[string]string{{"webhook/regexp": ".*"}})
+	regexpEmpty := NewEndpoint("empty.example.com", []string{"192.0.2.1"}, "A", 3600, []map[string]string{{"regexp": ""}})
+	matchSubdomain := NewEndpoint("subdomain.example.com", []string{"192.0.2.1"}, "A", 3600, []map[string]string{{"match-subdomain": "true"}})
+
 	tests := []struct {
 		name      string
 		endpoints []*endpoint.Endpoint
 		expected  []*endpoint.Endpoint
 	}{
 		{
-			name:      "No PTR endpoints - everything is kept",
+			name:      "Only supported endpoints - everything is kept",
 			endpoints: []*endpoint.Endpoint{a, aaaa, txt},
 			expected:  []*endpoint.Endpoint{a, aaaa, txt},
 		},
@@ -874,6 +879,16 @@ func TestMikrotikProvider_AdjustEndpoints(t *testing.T) {
 			name:      "Only PTR endpoints",
 			endpoints: []*endpoint.Endpoint{ptrV4, ptrV6},
 			expected:  []*endpoint.Endpoint{},
+		},
+		{
+			name:      "Regexp endpoints are dropped, the rest keep their order",
+			endpoints: []*endpoint.Endpoint{regexpCRD, a, regexpAnnotation, aaaa},
+			expected:  []*endpoint.Endpoint{a, aaaa},
+		},
+		{
+			name:      "Endpoints with an empty regexp or other properties are kept",
+			endpoints: []*endpoint.Endpoint{regexpEmpty, matchSubdomain},
+			expected:  []*endpoint.Endpoint{regexpEmpty, matchSubdomain},
 		},
 		{
 			name:      "No endpoints",

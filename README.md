@@ -31,11 +31,11 @@ For examples of creating DNS records either via CRDs or via Ingress/Service anno
 
 ### Regexp Records
 
-While the webhook can read records with a regexp defined, external-dns itself cannot manage them. This means that they either need to be excluded via `domainFilters` or `excludeDomains` so that external-dns will not try to assume ownership over them.
+Records with a `regexp` cannot be managed through external-dns. Endpoints that set the `regexp` property are ignored, and the webhook logs a warning for each of them. If you add `regexp` to an endpoint that external-dns already manages, external-dns deletes its existing record (unless it runs with `--policy=upsert-only` or `create-only`).
 
-The problem is that from Mikrotiks perspective, a DNS record can **either** have a `name` or a `regexp`. They are mutually exclusive.
+In RouterOS, a static DNS entry has **either** a `name` or a `regexp`. external-dns identifies records by name, and also derives the name of the TXT record that tracks ownership from it, so it has no way to recognize or own an entry without one.
 
-This is problematic because, even though we can create an `Endpoint` with no name, external-dns will try to create a TXT record to keep track of the ownership over said record. If the main record has no name, it errors out creating the TXT record too, since the TXT record name is based on the name of the main record.
+To match all subdomains of a name, use the [`match-subdomain`](#️-provider-specific-configuration) property instead. For anything more complex, create the entry directly in RouterOS. The webhook can read such entries without errors.
 
 See mirceanton/external-dns-provider-mikrotik#166
 
