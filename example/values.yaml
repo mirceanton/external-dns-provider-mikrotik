@@ -74,3 +74,6 @@ extraArgs:
   - --managed-record-types=MX
   - --managed-record-types=SRV
   - --managed-record-types=NS
+  # Raise these if syncs time out on large zones (defaults: 5s and 10s)
+  # - --webhook-provider-read-timeout=30s
+  # - --webhook-provider-write-timeout=30s
