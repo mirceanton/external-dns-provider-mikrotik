@@ -39,6 +39,14 @@ This is problematic because, even though we can create an `Endpoint` with no nam
 
 See mirceanton/external-dns-provider-mikrotik#166
 
+### PTR Records
+
+RouterOS cannot store static `PTR` records. Instead, it automatically answers `PTR` queries based on the static `A`/`AAAA` records.
+
+This means that the `--create-ptr` flag of external-dns has no effect with this provider: `PTR` endpoints are ignored, and reverse DNS works without them.
+
+See mirceanton/external-dns-provider-mikrotik#352
+
 ## ⚙️ Configuration Options
 
 ### MikroTik Connection Configuration
